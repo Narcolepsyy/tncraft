@@ -1,4 +1,4 @@
-const CACHE_NAME = 'tncraft-pwa-v7';
+const CACHE_NAME = 'tncraft-pwa-v8';
 const RELATIVE_SHELL = [
   './',
   './index.html',

@@ -13,7 +13,11 @@ import {
   normalizeNumericAnswer,
   syncContestMaxScore,
 } from './grading';
-import { scanSheetFromImageData } from './omrEngine';
+import {
+  calibrateSheetBubbleThresholds,
+  scanSheetFromImageData,
+  snapBlockGridOffset,
+} from './omrEngine';
 import { parseAnswerKeyTable } from '../utils/exportUtils';
 import { AnswerKey, Contest, SheetFormId, StudentPaper } from '../types';
 
@@ -384,5 +388,57 @@ describe('TNCraft Sheet Geometry & OMR Grading Engine', () => {
       part4MaxScore: 3,
     });
     expect(synced.maxScore).toBe(10);
+  });
+
+  it('auto-calibrates sheet thresholds for light HB pencil vs heavy 2B+bleed and snaps shifted printed bubble grids', () => {
+    // 1. Light HB pencil student (~0.40 marks on clean 0.04 paper) -> lowers threshold & enables faint rescue
+    const hbGroups = Array.from({ length: 16 }, () => [
+      { value: 'A', score: 0.41 },
+      { value: 'B', score: 0.04 },
+      { value: 'C', score: 0.05 },
+      { value: 'D', score: 0.03 },
+    ]);
+    const hbCal = calibrateSheetBubbleThresholds(hbGroups);
+    expect(hbCal.threshold).toBeLessThanOrEqual(0.32);
+    expect(hbCal.allowFaintRescue).toBe(true);
+
+    // 2. Heavy 2B pencil (~0.84) with back-page bleed noise (~0.16) -> raises threshold & disables faint rescue
+    const bleedGroups = Array.from({ length: 16 }, () => [
+      { value: 'A', score: 0.85 },
+      { value: 'B', score: 0.16 },
+      { value: 'C', score: 0.14 },
+      { value: 'D', score: 0.11 },
+    ]);
+    const bleedCal = calibrateSheetBubbleThresholds(bleedGroups);
+    expect(bleedCal.threshold).toBeGreaterThanOrEqual(0.38);
+    expect(bleedCal.allowFaintRescue).toBe(false);
+
+    // 3. Sub-block ring-match alignment recovers exact (+3, -2) pixel grid drift on printed circle outlines
+    const W = 240;
+    const H = 240;
+    const gray = new Uint8Array(W * H).fill(235);
+    const trueShiftX = 3;
+    const trueShiftY = -2;
+    const nominalPts: Array<{ cx: number; cy: number }> = [];
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        const cx = 40 + c * 46;
+        const cy = 40 + r * 46;
+        nominalPts.push({ cx, cy });
+        // Draw printed dark ring at shifted position (cx + 3, cy - 2), radius 8.5..9.5
+        const pcx = cx + trueShiftX;
+        const pcy = cy + trueShiftY;
+        for (let y = pcy - 12; y <= pcy + 12; y++) {
+          for (let x = pcx - 12; x <= pcx + 12; x++) {
+            const d = Math.hypot(x - pcx, y - pcy);
+            if (d >= 7.8 && d <= 9.6) {
+              gray[y * W + x] = 70;
+            }
+          }
+        }
+      }
+    }
+    const snapped = snapBlockGridOffset(gray, W, H, nominalPts, 8.7, 8.7, 6);
+    expect(snapped).toEqual({ dx: trueShiftX, dy: trueShiftY });
   });
 });

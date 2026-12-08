@@ -73,8 +73,23 @@ export interface AnswerKey {
 }
 
 export interface PaperWarning {
-  kind: 'unmatched_key' | 'duplicate_sbd' | 'blank_answers' | 'multi_marks' | 'incomplete_id';
+  kind:
+    | 'unmatched_key'
+    | 'duplicate_sbd'
+    | 'blank_answers'
+    | 'multi_marks'
+    | 'incomplete_id'
+    | 'low_confidence';
   message: string;
+}
+
+export interface LowConfidenceItem {
+  section: 'sbd' | 'examCode' | 'mcq' | 'tf' | 'short';
+  label: string;
+  reason: 'faint' | 'erase_residue';
+  cx?: number;
+  cy?: number;
+  r?: number;
 }
 
 export interface StudentPaper {

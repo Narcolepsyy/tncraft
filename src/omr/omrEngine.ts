@@ -3,6 +3,7 @@ import {
   AppSettings,
   BubbleCoord,
   Contest,
+  LowConfidenceItem,
   MCQChoice,
   Point2D,
   TFChoice,
@@ -49,6 +50,7 @@ export interface ScanResult {
   tfAnswers: TFQuestionAnswer[];
   shortAnswers: string[];
   grade: GradeComputation;
+  lowConfidenceItems?: LowConfidenceItem[];
   annotatedDataUrl: string;
 }
 
@@ -112,8 +114,9 @@ export function computeHomography(dst: Point2D[], src: Point2D[]): number[] {
 }
 
 /**
- * Stretch compressed dynamic range (2nd..98th percentile -> 8..248) on warped paper regions
- * so underexposed low-light or hazy photos regain crisp ink-vs-paper separation.
+ * Local flat-field illumination flattening + dynamic-range normalization on warped paper regions.
+ * Estimates a smooth paper-background brightness surface via coarse block-wise 85th percentiles
+ * so simultaneous lamp glare and deep hand shadows on the same sheet flatten to uniform bright paper.
  */
 export function normalizeIlluminationRgba(
   rgba: Uint8ClampedArray,
@@ -122,9 +125,110 @@ export function normalizeIlluminationRgba(
 ): Uint8ClampedArray {
   const total = width * height;
   if (total === 0) return rgba;
+
+  // 1. Coarse grid 85th-percentile local paper brightness estimation (immune to dark bubbles)
+  const gx = Math.max(4, Math.min(20, Math.round(width / 64)));
+  const gy = Math.max(4, Math.min(20, Math.round(height / 64)));
+  const cellW = width / gx;
+  const cellH = height / gy;
+  const bgGrid = new Float32Array(gx * gy);
+  const bins = new Uint32Array(32);
+
+  let minBg = 255;
+  let maxBg = 0;
+
+  for (let cy = 0; cy < gy; cy++) {
+    const y0 = Math.floor(cy * cellH);
+    const y1 = Math.min(height, Math.ceil((cy + 1) * cellH));
+    for (let cx = 0; cx < gx; cx++) {
+      const x0 = Math.floor(cx * cellW);
+      const x1 = Math.min(width, Math.ceil((cx + 1) * cellW));
+      bins.fill(0);
+      let cnt = 0;
+      for (let y = y0; y < y1; y += 2) {
+        const rowOff = y * width;
+        for (let x = x0; x < x1; x += 2) {
+          const p = (rowOff + x) * 4;
+          const g = (rgba[p] * 77 + rgba[p + 1] * 150 + rgba[p + 2] * 29) >> 8;
+          bins[g >> 3]++;
+          cnt++;
+        }
+      }
+      const target = Math.floor(cnt * 0.85);
+      let acc = 0;
+      let val = 235;
+      for (let b = 0; b < 32; b++) {
+        acc += bins[b];
+        if (acc >= target) {
+          val = Math.min(255, b * 8 + 4);
+          break;
+        }
+      }
+      bgGrid[cy * gx + cx] = val;
+      if (val < minBg) minBg = val;
+      if (val > maxBg) maxBg = val;
+    }
+  }
+
+  let working: Uint8ClampedArray = rgba;
+
+  // Apply flat-field illumination division when there is uneven shadow/glare OR dim ambient light
+  if (maxBg - minBg > 18 || minBg < 192) {
+    // 3x3 smooth pass on the coarse background grid so gain transitions have zero block seams
+    const smoothGrid = new Float32Array(gx * gy);
+    for (let cy = 0; cy < gy; cy++) {
+      for (let cx = 0; cx < gx; cx++) {
+        let wSum = 0;
+        let vSum = 0;
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = Math.max(0, Math.min(gy - 1, cy + dy));
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = Math.max(0, Math.min(gx - 1, cx + dx));
+            const w = (dx === 0 ? 2 : 1) * (dy === 0 ? 2 : 1);
+            vSum += bgGrid[ny * gx + nx] * w;
+            wSum += w;
+          }
+        }
+        smoothGrid[cy * gx + cx] = vSum / wSum;
+      }
+    }
+
+    const flat = new Uint8ClampedArray(rgba.length);
+    for (let y = 0; y < height; y++) {
+      const fy = y / cellH - 0.5;
+      const iy0 = Math.max(0, Math.min(gy - 1, Math.floor(fy)));
+      const iy1 = Math.max(0, Math.min(gy - 1, iy0 + 1));
+      const wy = Math.max(0, Math.min(1, fy - iy0));
+      const rowOff = y * width;
+
+      for (let x = 0; x < width; x++) {
+        const fx = x / cellW - 0.5;
+        const ix0 = Math.max(0, Math.min(gx - 1, Math.floor(fx)));
+        const ix1 = Math.max(0, Math.min(gx - 1, ix0 + 1));
+        const wx = Math.max(0, Math.min(1, fx - ix0));
+
+        const b00 = smoothGrid[iy0 * gx + ix0];
+        const b10 = smoothGrid[iy0 * gx + ix1];
+        const b01 = smoothGrid[iy1 * gx + ix0];
+        const b11 = smoothGrid[iy1 * gx + ix1];
+        const localBg =
+          (b00 * (1 - wx) + b10 * wx) * (1 - wy) + (b01 * (1 - wx) + b11 * wx) * wy;
+
+        const gain = Math.min(3.6, 238 / Math.max(28, localBg));
+        const p = (rowOff + x) * 4;
+        flat[p] = Math.min(255, Math.round(rgba[p] * gain));
+        flat[p + 1] = Math.min(255, Math.round(rgba[p + 1] * gain));
+        flat[p + 2] = Math.min(255, Math.round(rgba[p + 2] * gain));
+        flat[p + 3] = rgba[p + 3];
+      }
+    }
+    working = flat;
+  }
+
+  // 2. Final black-point / washed-out haze stretch if dynamic range is still compressed
   const hist = new Uint32Array(256);
   for (let i = 0, p = 0; i < total; i++, p += 4) {
-    const g = (rgba[p] * 77 + rgba[p + 1] * 150 + rgba[p + 2] * 29) >> 8;
+    const g = (working[p] * 77 + working[p + 1] * 150 + working[p + 2] * 29) >> 8;
     hist[g]++;
   }
 
@@ -150,18 +254,17 @@ export function normalizeIlluminationRgba(
   }
 
   const span = pHigh - pLow;
-  // Already full-range or uniform blank frame
-  if (span < 18 || (pLow <= 28 && pHigh >= 215)) {
-    return rgba;
+  if (span < 18 || (pLow <= 32 && pHigh >= 215)) {
+    return working;
   }
 
-  const out = new Uint8ClampedArray(rgba.length);
+  const out = new Uint8ClampedArray(working.length);
   const scale = 240 / span;
-  for (let p = 0; p < rgba.length; p += 4) {
-    out[p] = Math.max(0, Math.min(255, Math.round((rgba[p] - pLow) * scale + 8)));
-    out[p + 1] = Math.max(0, Math.min(255, Math.round((rgba[p + 1] - pLow) * scale + 8)));
-    out[p + 2] = Math.max(0, Math.min(255, Math.round((rgba[p + 2] - pLow) * scale + 8)));
-    out[p + 3] = rgba[p + 3];
+  for (let p = 0; p < working.length; p += 4) {
+    out[p] = Math.max(0, Math.min(255, Math.round((working[p] - pLow) * scale + 8)));
+    out[p + 1] = Math.max(0, Math.min(255, Math.round((working[p + 1] - pLow) * scale + 8)));
+    out[p + 2] = Math.max(0, Math.min(255, Math.round((working[p + 2] - pLow) * scale + 8)));
+    out[p + 3] = working[p + 3];
   }
   return out;
 }
@@ -456,22 +559,29 @@ function extractSquareFiducials(
 }
 
 /**
- * Recognize the Vietnamese Ministry BGD-2025 printed answer sheet's 6/7-fiducial constellation:
- * - Middle collinear horizontal triad (mL, mM at ~0.673, mR)
- * - Bottom pair (bL, bR) at ~1.05 * |mR - mL| below (mL, mR)
- * - Header SBD top-left fiducial hTM at ~0.45 * |mR - mL| above mM (plus optional hTL above mL)
+ * Recognize the Vietnamese Ministry BGD-2025 printed answer sheet's 6/7-fiducial constellation
+ * at ANY rotation (0°, 90°, 180° upside-down, 270°, or tilted) AND with 1-fiducial occlusion recovery:
+ * - Middle collinear horizontal triad (mL, mM at ~0.673, mR) — chiral asymmetry uniquely resolves rotation!
+ * - Bottom pair (bL, bR) at ~1.05 * |mR - mL| along sheet-down (+v) from (mL, mR)
+ * - Header SBD top-left fiducial hTM at ~0.45 * |mR - mL| along sheet-up (-v) from mM (plus optional hTL)
  */
 export function detectMinistryBgdConstellation(
   blobs: FiducialBlob[],
-  width: number
+  width: number,
+  height = width
 ): MinistryBgdConstellation | null {
-  if (blobs.length < 6) return null;
+  if (blobs.length < 5) return null;
 
   const sortedByArea = [...blobs].sort((a, b) => b.area - a.area);
-  const refArea = sortedByArea[Math.min(5, sortedByArea.length - 1)].area;
-  const major = blobs.filter((b) => b.area >= refArea * 0.45 && b.fillRatio >= 0.78);
-  if (major.length < 6) return null;
+  // Anchor reference fiducial area to the 2nd largest square so filled circular bubbles
+  // on 4-corner TNCraft sheets (fillRatio <= pi/4 = 0.785, smaller area) never masquerade as fiducials.
+  const refArea = sortedByArea[Math.min(1, sortedByArea.length - 1)].area;
+  const major = blobs.filter(
+    (b) => b.area >= refArea * 0.45 && b.area <= refArea * 2.2 && b.fillRatio >= 0.8
+  );
+  if (major.length < 5) return null;
 
+  const minSpan = Math.min(width, height) * 0.36;
   let best: { score: number; result: MinistryBgdConstellation } | null = null;
 
   for (let i = 0; i < major.length; i++) {
@@ -482,16 +592,17 @@ export function detectMinistryBgdConstellation(
       const dx = mR.cx - mL.cx;
       const dy = mR.cy - mL.cy;
       const span = Math.hypot(dx, dy);
-      if (dx < width * 0.42 || Math.abs(dy) > dx * 0.35) continue;
+      // Rotation-invariant span check (allows 0°, 90°, 180°, 270°, and tilted captures)
+      if (span < minSpan) continue;
 
       const ux = dx / span;
       const uy = dy / span;
-      // Downward normal
+      // Right-hand downward normal in sheet coordinates
       const vx = -uy;
       const vy = ux;
 
       // Find collinear middle-right SBD bottom anchor mM at t in [0.58, 0.76] (canonical 0.673)
-      let mM: FiducialBlob | null = null;
+      let mMBlob: FiducialBlob | null = null;
       let bestMidErr = Infinity;
       for (const b of major) {
         if (b === mL || b === mR) continue;
@@ -499,18 +610,18 @@ export function detectMinistryBgdConstellation(
         const ry = b.cy - mL.cy;
         const t = (rx * ux + ry * uy) / span;
         const perp = Math.abs(rx * vx + ry * vy) / span;
-        if (t >= 0.58 && t <= 0.76 && perp <= 0.03) {
+        if (t >= 0.58 && t <= 0.76 && perp <= 0.032) {
           const err = Math.abs(t - 0.673) + perp * 2;
           if (err < bestMidErr) {
             bestMidErr = err;
-            mM = b;
+            mMBlob = b;
           }
         }
       }
-      if (!mM) continue;
 
       const findNearNormal = (
-        origin: FiducialBlob,
+        originX: number,
+        originY: number,
         minDistRatio: number,
         maxDistRatio: number,
         latTolRatio: number
@@ -518,9 +629,9 @@ export function detectMinistryBgdConstellation(
         let pick: FiducialBlob | null = null;
         let bestScore = -Infinity;
         for (const b of major) {
-          if (b === mL || b === mR || b === mM) continue;
-          const rx = b.cx - origin.cx;
-          const ry = b.cy - origin.cy;
+          if (b === mL || b === mR || b === mMBlob) continue;
+          const rx = b.cx - originX;
+          const ry = b.cy - originY;
           const vProj = (rx * vx + ry * vy) / span;
           const uProj = Math.abs(rx * ux + ry * uy) / span;
           if (vProj >= minDistRatio && vProj <= maxDistRatio && uProj <= latTolRatio) {
@@ -534,42 +645,113 @@ export function detectMinistryBgdConstellation(
         return pick;
       };
 
-      const bL = findNearNormal(mL, 0.85, 1.30, 0.09);
-      const bR = findNearNormal(mR, 0.85, 1.30, 0.09);
-      const hTM = findNearNormal(mM, -0.58, -0.32, 0.08);
-      if (!bL || !bR || !hTM) continue;
+      const bLBlob = findNearNormal(mL.cx, mL.cy, 0.85, 1.32, 0.095);
+      const bRBlob = findNearNormal(mR.cx, mR.cy, 0.85, 1.32, 0.095);
+      const hTLBlob = findNearNormal(mL.cx, mL.cy, -0.58, -0.32, 0.085);
 
-      const hTLBlob = findNearNormal(mL, -0.58, -0.32, 0.08);
-      const upVecX = hTM.cx - mM.cx;
-      const upVecY = hTM.cy - mM.cy;
+      let mMPt: Point2D | null = mMBlob ? { x: mMBlob.cx, y: mMBlob.cy } : null;
+      let hTMBlob: FiducialBlob | null = null;
+      let occludedCount = 0;
+
+      if (mMBlob) {
+        hTMBlob = findNearNormal(mMBlob.cx, mMBlob.cy, -0.58, -0.32, 0.085);
+      } else if (bLBlob && bRBlob) {
+        // Occlusion fallback: mM itself is covered by a thumb/staple — find hTM above mL->mR at t~0.673
+        let bestHtmErr = Infinity;
+        for (const b of major) {
+          if (b === mL || b === mR || b === bLBlob || b === bRBlob || b === hTLBlob) continue;
+          const rx = b.cx - mL.cx;
+          const ry = b.cy - mL.cy;
+          const t = (rx * ux + ry * uy) / span;
+          const vProj = (rx * vx + ry * vy) / span;
+          if (t >= 0.58 && t <= 0.76 && vProj >= -0.58 && vProj <= -0.32) {
+            const err = Math.abs(t - 0.673);
+            if (err < bestHtmErr) {
+              bestHtmErr = err;
+              hTMBlob = b;
+            }
+          }
+        }
+        if (hTMBlob) {
+          const rx = hTMBlob.cx - mL.cx;
+          const ry = hTMBlob.cy - mL.cy;
+          const t = (rx * ux + ry * uy) / span;
+          mMPt = { x: mL.cx + t * dx, y: mL.cy + t * dy };
+          bestMidErr = Math.abs(t - 0.673);
+          occludedCount += 1;
+        }
+      }
+
+      if (!mMPt) continue;
+
+      // Resolve 1 missing corner among {bL, bR, hTM} via parallelogram completion
+      let bLPt: Point2D | null = bLBlob ? { x: bLBlob.cx, y: bLBlob.cy } : null;
+      let bRPt: Point2D | null = bRBlob ? { x: bRBlob.cx, y: bRBlob.cy } : null;
+      let hTMPt: Point2D | null = hTMBlob ? { x: hTMBlob.cx, y: hTMBlob.cy } : null;
+
+      if (!bLPt && bRPt && hTMPt && occludedCount === 0) {
+        bLPt = { x: mL.cx + (bRPt.x - mR.cx), y: mL.cy + (bRPt.y - mR.cy) };
+        occludedCount += 1;
+      } else if (!bRPt && bLPt && hTMPt && occludedCount === 0) {
+        bRPt = { x: mR.cx + (bLPt.x - mL.cx), y: mR.cy + (bLPt.y - mL.cy) };
+        occludedCount += 1;
+      } else if (!hTMPt && bLPt && bRPt && occludedCount === 0) {
+        if (hTLBlob) {
+          hTMPt = { x: mMPt.x + (hTLBlob.cx - mL.cx), y: mMPt.y + (hTLBlob.cy - mL.cy) };
+          occludedCount += 1;
+        } else {
+          // Extrapolate header height (~0.435 * body height) if both header markers were occluded
+          const bodyDownX = (bLPt.x - mL.cx + (bRPt.x - mR.cx)) * 0.5;
+          const bodyDownY = (bLPt.y - mL.cy + (bRPt.y - mR.cy)) * 0.5;
+          hTMPt = { x: mMPt.x - bodyDownX * 0.435, y: mMPt.y - bodyDownY * 0.435 };
+          occludedCount += 2;
+        }
+      }
+
+      if (!bLPt || !bRPt || !hTMPt || occludedCount > 1) continue;
+
+      // Sanity check bottom span consistency with middle span (prevents false parallelogram hallucinations)
+      const bottomSpan = Math.hypot(bRPt.x - bLPt.x, bRPt.y - bLPt.y);
+      if (bottomSpan < span * 0.72 || bottomSpan > span * 1.38) continue;
+
+      const upVecX = hTMPt.x - mMPt.x;
+      const upVecY = hTMPt.y - mMPt.y;
 
       const hTL: Point2D = hTLBlob
         ? { x: hTLBlob.cx, y: hTLBlob.cy }
         : { x: mL.cx + upVecX, y: mL.cy + upVecY };
       const hTR: Point2D = { x: mR.cx + upVecX, y: mR.cy + upVecY };
 
-      const score =
-        span +
-        (mL.contrast + mM.contrast + mR.contrast + bL.contrast + bR.contrast + hTM.contrast) * 0.5 -
-        bestMidErr * 300;
+      const contrastSum =
+        mL.contrast +
+        mR.contrast +
+        (mMBlob?.contrast ?? 40) +
+        (bLBlob?.contrast ?? 40) +
+        (bRBlob?.contrast ?? 40) +
+        (hTMBlob?.contrast ?? 40) +
+        (hTLBlob ? hTLBlob.contrast * 0.6 : 0);
+
+      // Strongly prefer complete 6/7-fiducial detections over 5-fiducial occluded fallbacks
+      const completenessBonus = (occludedCount === 0 ? 700 : 0) + (hTLBlob ? 180 : 0);
+      const score = span + contrastSum * 0.5 + completenessBonus - bestMidErr * 320;
 
       if (!best || score > best.score) {
         best = {
           score,
           result: {
             hTL,
-            hTM: { x: hTM.cx, y: hTM.cy },
+            hTM: hTMPt,
             hTR,
             mL: { x: mL.cx, y: mL.cy },
-            mM: { x: mM.cx, y: mM.cy },
+            mM: mMPt,
             mR: { x: mR.cx, y: mR.cy },
-            bL: { x: bL.cx, y: bL.cy },
-            bR: { x: bR.cx, y: bR.cy },
+            bL: bLPt,
+            bR: bRPt,
             outerQuad: {
               tl: hTL,
               tr: hTR,
-              br: { x: bR.cx, y: bR.cy },
-              bl: { x: bL.cx, y: bL.cy },
+              br: bRPt,
+              bl: bLPt,
             },
           },
         };
@@ -593,7 +775,7 @@ export function detectFiducialCorners(
   const blobs = extractSquareFiducials(binary, gray, width, height);
   if (blobs.length < 4) return null;
 
-  const ministry = detectMinistryBgdConstellation(blobs, width);
+  const ministry = detectMinistryBgdConstellation(blobs, width, height);
   if (ministry) {
     return ministry.outerQuad;
   }
@@ -773,12 +955,184 @@ function measureCircleFill(
   return (binRatio * 0.58 + relDark * 0.42) * spatialFactor;
 }
 
+interface SheetCalibration {
+  threshold: number;
+  markedMedian: number;
+  emptyP90: number;
+  allowFaintRescue: boolean;
+}
+
+/**
+ * Local sub-block grid alignment via printed circle-outline trough matching.
+ * Compensates for bowed paper, lens distortion, and uneven photocopier stretch per block.
+ */
+export function snapBlockGridOffset(
+  gray: Uint8Array,
+  imgW: number,
+  imgH: number,
+  centers: Array<{ cx: number; cy: number }>,
+  ringRx: number,
+  ringRy = ringRx,
+  maxShift = 6
+): { dx: number; dy: number } {
+  if (centers.length < 4) return { dx: 0, dy: 0 };
+
+  const samples = 12;
+  const bOx = new Float32Array(samples);
+  const bOy = new Float32Array(samples);
+  const oOx = new Float32Array(samples);
+  const oOy = new Float32Array(samples);
+  for (let s = 0; s < samples; s++) {
+    const a = (s / samples) * Math.PI * 2;
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+    bOx[s] = ringRx * ca;
+    bOy[s] = ringRy * sa;
+    oOx[s] = (ringRx + 3.0) * ca;
+    oOy[s] = (ringRy + 3.0) * sa;
+  }
+
+  // Cap evaluated bubbles to 32 evenly spaced points for <0.3ms execution per block
+  const step = Math.max(1, Math.floor(centers.length / 32));
+  const evalShift = (dx: number, dy: number): number => {
+    let contrastSum = 0;
+    let cnt = 0;
+    for (let i = 0; i < centers.length; i += step) {
+      const cx = centers[i].cx + dx;
+      const cy = centers[i].cy + dy;
+      let bSum = 0;
+      let oSum = 0;
+      let valid = 0;
+      for (let s = 0; s < samples; s++) {
+        const bx = Math.round(cx + bOx[s]);
+        const by = Math.round(cy + bOy[s]);
+        const ox = Math.round(cx + oOx[s]);
+        const oy = Math.round(cy + oOy[s]);
+        if (
+          bx >= 0 &&
+          bx < imgW &&
+          by >= 0 &&
+          by < imgH &&
+          ox >= 0 &&
+          ox < imgW &&
+          oy >= 0 &&
+          oy < imgH
+        ) {
+          bSum += gray[by * imgW + bx];
+          oSum += gray[oy * imgW + ox];
+          valid++;
+        }
+      }
+      if (valid >= 8) {
+        contrastSum += (oSum - bSum) / valid;
+        cnt++;
+      }
+    }
+    return (cnt > 0 ? contrastSum / cnt : 0) - 0.12 * (dx * dx + dy * dy);
+  };
+
+  const baseScore = evalShift(0, 0);
+  let bestScore = baseScore;
+  let bestDx = 0;
+  let bestDy = 0;
+
+  for (let dx = -maxShift; dx <= maxShift; dx += 2) {
+    for (let dy = -maxShift; dy <= maxShift; dy += 2) {
+      const sc = evalShift(dx, dy);
+      if (sc > bestScore) {
+        bestScore = sc;
+        bestDx = dx;
+        bestDy = dy;
+      }
+    }
+  }
+
+  const cDx = bestDx;
+  const cDy = bestDy;
+  for (let dx = cDx - 1; dx <= cDx + 1; dx++) {
+    for (let dy = cDy - 1; dy <= cDy + 1; dy++) {
+      if (Math.abs(dx) <= maxShift && Math.abs(dy) <= maxShift) {
+        const sc = evalShift(dx, dy);
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestDx = dx;
+          bestDy = dy;
+        }
+      }
+    }
+  }
+
+  // Only accept non-zero shift if a genuine printed ring-border trough beats (0,0) clearly
+  if (bestScore > baseScore + 2.2) {
+    return { dx: bestDx, dy: bestDy };
+  }
+  return { dx: 0, dy: 0 };
+}
+
+/**
+ * Sheet-wide bimodal auto-calibration across all measured bubble groups on the sheet.
+ * Learns the exact empty-paper noise/bleed ceiling AND the student's ink darkness on this sheet.
+ */
+export function calibrateSheetBubbleThresholds(
+  groups: Array<Array<{ value: string; score: number }>>
+): SheetCalibration {
+  const nonPeakScores: number[] = [];
+  const peakScores: number[] = [];
+
+  for (const g of groups) {
+    if (g.length < 2) continue;
+    const sorted = [...g].sort((a, b) => b.score - a.score);
+    peakScores.push(sorted[0].score);
+    for (let i = 1; i < sorted.length; i++) {
+      nonPeakScores.push(sorted[i].score);
+    }
+  }
+
+  nonPeakScores.sort((a, b) => a - b);
+  const emptyP90 =
+    nonPeakScores.length >= 10
+      ? nonPeakScores[Math.floor(nonPeakScores.length * 0.92)]
+      : 0.1;
+
+  // Candidate real marks sit cleanly above the empty-paper 92nd percentile
+  const minCandidate = Math.max(0.28, emptyP90 + 0.14);
+  const markedScores = peakScores
+    .filter((s) => s >= minCandidate)
+    .sort((a, b) => a - b);
+
+  if (markedScores.length < 5) {
+    return {
+      threshold: Math.max(0.32, Math.min(0.42, emptyP90 + 0.15)),
+      markedMedian: 0.65,
+      emptyP90,
+      allowFaintRescue: true,
+    };
+  }
+
+  const markedMedian = markedScores[Math.floor(markedScores.length * 0.5)];
+  const markedP15 = markedScores[Math.floor(markedScores.length * 0.15)];
+
+  // Position threshold cleanly between emptyP90 and the lighter end of real marks (markedP15)
+  const noiseFloor = emptyP90 + 0.14;
+  const valleyMid = emptyP90 * 0.55 + markedP15 * 0.45;
+  const rawThreshold = Math.max(0.29, noiseFloor, valleyMid);
+  const threshold = Math.min(0.44, rawThreshold);
+
+  return {
+    threshold,
+    markedMedian,
+    emptyP90,
+    // Enable light-HB-pencil rescue ONLY on sheets whose student marks are genuinely light
+    allowFaintRescue: markedMedian < 0.56,
+  };
+}
+
 function pickMarkedChoice(
   items: Array<{ value: string; score: number }>,
   eraseMode: 'normal' | 'high',
   minMarkThreshold = 0.34,
   allowFaintRescue = true
-): { value: string; multi: boolean } {
+): { value: string; multi: boolean; lowConfidence?: 'faint' | 'erase_residue' } {
   const scored = [...items].sort((a, b) => b.score - a.score);
   if (scored.length === 0) return { value: '', multi: false };
   const top = scored[0];
@@ -794,12 +1148,12 @@ function pickMarkedChoice(
     allowFaintRescue &&
     top.score < minMarkThreshold &&
     items.length >= 4 &&
-    top.score >= 0.26 &&
-    medianRest <= 0.10 &&
-    top.score - second.score >= 0.15 &&
-    top.score >= second.score * 2.1
+    top.score >= 0.22 &&
+    medianRest <= 0.11 &&
+    top.score - second.score >= 0.13 &&
+    top.score >= second.score * 2.0
   ) {
-    return { value: top.value, multi: false };
+    return { value: top.value, multi: false, lowConfidence: 'faint' };
   }
 
   if (top.score < minMarkThreshold) {
@@ -814,12 +1168,20 @@ function pickMarkedChoice(
   if (second.score >= minMarkThreshold) {
     const dominanceRatio = eraseMode === 'high' ? 1.22 : 1.42;
     if (top.score >= second.score * dominanceRatio) {
-      return { value: top.value, multi: false };
+      const eraseResidue = top.score < second.score * 1.65 ? 'erase_residue' : undefined;
+      return { value: top.value, multi: false, lowConfidence: eraseResidue };
     }
     return { value: 'MULTI', multi: true };
   }
 
-  return { value: top.value, multi: false };
+  const nearThreshold =
+    top.score < minMarkThreshold + 0.045
+      ? 'faint'
+      : second.score >= minMarkThreshold * 0.86 && top.score < second.score * 1.55
+        ? 'erase_residue'
+        : undefined;
+
+  return { value: top.value, multi: false, lowConfidence: nearThreshold };
 }
 
 /**
@@ -829,20 +1191,28 @@ function pickMarkedChoice(
 function resolvePart3QuestionColumns(
   colGroups: Array<Array<{ value: string; score: number }>>,
   eraseMode: 'normal' | 'high',
-  sheetRefScore: number
-): string[] {
+  calibration: SheetCalibration
+): { cols: string[]; lowConfidenceCols: Array<{ col: number; reason: 'faint' | 'erase_residue' }> } {
   const colPeaks = colGroups.map((g) =>
     g.reduce((max, item) => (item.score > max ? item.score : max), 0)
   );
   const questionPeak = Math.max(...colPeaks, 0);
 
   // Any secondary column in the same question must be at least 48% as dark as the strongest column
-  // in this question AND at least 44% as dark as the student's median mark on the sheet.
-  const effectiveThreshold = Math.max(0.35, sheetRefScore * 0.44, questionPeak * 0.48);
-  const allowFaint = sheetRefScore < 0.45 && questionPeak < 0.48;
+  // in this question AND above the sheet-calibrated threshold.
+  const effectiveThreshold = Math.max(
+    calibration.threshold,
+    calibration.markedMedian * 0.44,
+    questionPeak * 0.48
+  );
+  const allowFaint = calibration.allowFaintRescue && questionPeak < 0.48;
 
-  const pickedCols = colGroups.map((group) => {
+  const lowConfidenceCols: Array<{ col: number; reason: 'faint' | 'erase_residue' }> = [];
+  const pickedCols = colGroups.map((group, colIdx) => {
     const res = pickMarkedChoice(group, eraseMode, effectiveThreshold, allowFaint);
+    if (res.lowConfidence && res.value && !res.multi) {
+      lowConfidenceCols.push({ col: colIdx, reason: res.lowConfidence });
+    }
     return res.multi ? '?' : res.value || '';
   });
 
@@ -875,15 +1245,20 @@ function resolvePart3QuestionColumns(
         }
       }
       const keepSet = new Set(bestRun);
-      return pickedCols.map((v, idx) => (keepSet.has(idx) ? v : ''));
+      return {
+        cols: pickedCols.map((v, idx) => (keepSet.has(idx) ? v : '')),
+        lowConfidenceCols: lowConfidenceCols.filter((c) => keepSet.has(c.col)),
+      };
     }
   }
 
-  return pickedCols;
+  return { cols: pickedCols, lowConfidenceCols };
 }
 
 /**
- * Dedicated sub-pixel dual-region scanner for real printed Vietnamese Ministry BGD-2025 sheets.
+ * Dedicated sub-pixel dual-region scanner for real printed Vietnamese Ministry BGD-2025 sheets
+ * with flat-field illumination flattening, per-block ring-match micro-alignment,
+ * sheet-wide bimodal auto-calibration, and per-bubble confidence diagnostics.
  */
 function scanMinistryBgdSheet(
   data: Uint8ClampedArray,
@@ -938,25 +1313,32 @@ function scanMinistryBgdSheet(
   const bodyThresh = adaptiveThresholdImage(normBodyRgba, BODY_W, BODY_H, 0.79, 24);
 
   const overlayBubbles: BubbleCoord[] = [];
-  const strongMarkScores: number[] = [];
-  // Composite layout: top header 1000x364 + bottom body 1000x1050 = 1000x1414
+  const lowConfidenceItems: LowConfidenceItem[] = [];
   const HEADER_H = 364;
-  // ID box sits inside header from x=673..1000, y=0..364
   const mapIdToComposite = (ix: number, iy: number): { cx: number; cy: number } => ({
     cx: 673 + (ix / ID_W) * (1000 - 673),
     cy: (iy / ID_H) * HEADER_H,
   });
 
-  // 1. Decode 8-column SBD box (gracefully handles both 6-digit and 8-digit SBD)
-  const sbdCols: string[] = [];
+  // === PASS 1: Local Sub-Block Ring-Match Alignment + Bubble Score Measurement ===
+
+  // 1a. Snap SBD box (8x10 ovals, printed outline rx=7.0, ry=7.9 in 400x500 space)
+  const sbdBasePts: Array<{ cx: number; cy: number }> = [];
   for (let c = 0; c < 8; c++) {
-    const cx = 31.5 + c * 27.1;
-    const group: Array<{ value: string; score: number }> = [];
     for (let d = 0; d <= 9; d++) {
-      const cy = 130.0 + d * 35.6;
-      const sc = measureCircleFill(idThresh, ID_W, ID_H, cx, cy, 7.2);
-      group.push({ value: String(d), score: sc });
+      sbdBasePts.push({ cx: 31.5 + c * 27.1, cy: 130.0 + d * 35.6 });
+    }
+  }
+  const sbdShift = snapBlockGridOffset(idThresh.gray, ID_W, ID_H, sbdBasePts, 7.0, 7.9, 5);
+  const sbdGroups: Array<Array<{ value: string; score: number; cx: number; cy: number }>> = [];
+  for (let c = 0; c < 8; c++) {
+    const cx = 31.5 + c * 27.1 + sbdShift.dx;
+    const group: Array<{ value: string; score: number; cx: number; cy: number }> = [];
+    for (let d = 0; d <= 9; d++) {
+      const cy = 130.0 + d * 35.6 + sbdShift.dy;
+      const sc = measureCircleFill(idThresh, ID_W, ID_H, cx, cy, 6.0);
       const comp = mapIdToComposite(cx, cy);
+      group.push({ value: String(d), score: sc, cx: comp.cx, cy: comp.cy });
       overlayBubbles.push({
         id: `m_sbd_${c}_${d}`,
         section: 'sbd',
@@ -967,21 +1349,26 @@ function scanMinistryBgdSheet(
         r: 7.5,
       });
     }
-    const res = pickMarkedChoice(group, settings.eraseMode);
-    sbdCols.push(res.multi ? '?' : res.value);
+    sbdGroups.push(group);
   }
-  const sbd = sbdCols.join('');
 
-  // 2. Decode 4-column Exam Code box (gracefully handles 3-digit or 4-digit codes)
-  const codeCols: string[] = [];
+  // 1b. Snap Exam Code box (4x10 ovals)
+  const codeBasePts: Array<{ cx: number; cy: number }> = [];
   for (let c = 0; c < 4; c++) {
-    const cx = 287.5 + c * 26.5;
-    const group: Array<{ value: string; score: number }> = [];
     for (let d = 0; d <= 9; d++) {
-      const cy = 130.0 + d * 35.6;
-      const sc = measureCircleFill(idThresh, ID_W, ID_H, cx, cy, 7.2);
-      group.push({ value: String(d), score: sc });
+      codeBasePts.push({ cx: 287.5 + c * 26.5, cy: 130.0 + d * 35.6 });
+    }
+  }
+  const codeShift = snapBlockGridOffset(idThresh.gray, ID_W, ID_H, codeBasePts, 7.0, 7.9, 5);
+  const codeGroups: Array<Array<{ value: string; score: number; cx: number; cy: number }>> = [];
+  for (let c = 0; c < 4; c++) {
+    const cx = 287.5 + c * 26.5 + codeShift.dx;
+    const group: Array<{ value: string; score: number; cx: number; cy: number }> = [];
+    for (let d = 0; d <= 9; d++) {
+      const cy = 130.0 + d * 35.6 + codeShift.dy;
+      const sc = measureCircleFill(idThresh, ID_W, ID_H, cx, cy, 6.0);
       const comp = mapIdToComposite(cx, cy);
+      group.push({ value: String(d), score: sc, cx: comp.cx, cy: comp.cy });
       overlayBubbles.push({
         id: `m_code_${c}_${d}`,
         section: 'examCode',
@@ -992,213 +1379,335 @@ function scanMinistryBgdSheet(
         r: 7.5,
       });
     }
-    const res = pickMarkedChoice(group, settings.eraseMode);
-    codeCols.push(res.multi ? '?' : res.value);
+    codeGroups.push(group);
   }
-  const examCode = codeCols.join('');
 
-  // 3. Decode Part I (MCQ up to 40)
+  // 1c. Snap Part I per 10-question block (printed circle outline r=8.7 in 1000x1050 body)
   const p1Starts = [92.5, 327.5, 559.5, 793.5];
   const choices: MCQChoice[] = ['A', 'B', 'C', 'D'];
   const p1Count = contest.enablePart1 ? Math.min(40, contest.part1Questions) : 0;
   const p1ScanLimit = contest.enablePart1 ? (keys.length === 0 ? 40 : p1Count) : 0;
-  const mcqAnswers: MCQChoice[] = [];
+  const p1BlockShifts = p1Starts.map((startX, blockIdx) => {
+    if (blockIdx * 10 >= p1ScanLimit) return { dx: 0, dy: 0 };
+    const pts: Array<{ cx: number; cy: number }> = [];
+    for (let row = 0; row < 10; row++) {
+      for (let oi = 0; oi < 4; oi++) {
+        pts.push({ cx: startX + oi * 47.0, cy: 113.2 + row * 24.0 });
+      }
+    }
+    return snapBlockGridOffset(bodyThresh.gray, BODY_W, BODY_H, pts, 8.7, 8.7, 6);
+  });
 
+  const p1Groups: Array<Array<{ value: string; score: number; cx: number; cy: number }>> = [];
   for (let q = 0; q < p1ScanLimit; q++) {
     const block = Math.floor(q / 10);
     const row = q % 10;
-    const cy = 113.2 + row * 24.0;
-    const group: Array<{ value: string; score: number }> = [];
-
+    const sh = p1BlockShifts[block];
+    const cy = 113.2 + row * 24.0 + sh.dy;
+    const group: Array<{ value: string; score: number; cx: number; cy: number }> = [];
     for (let oi = 0; oi < 4; oi++) {
-      const cx = p1Starts[block] + oi * 47.0;
+      const cx = p1Starts[block] + oi * 47.0 + sh.dx;
       const sc = measureCircleFill(bodyThresh, BODY_W, BODY_H, cx, cy, 6.5);
-      group.push({ value: choices[oi], score: sc });
+      group.push({ value: choices[oi], score: sc, cx, cy: HEADER_H + cy });
     }
-    const res = pickMarkedChoice(group, settings.eraseMode);
-    const topSc = Math.max(...group.map((g) => g.score), 0);
-    if (res.value && res.value !== 'MULTI' && topSc >= 0.42) {
-      strongMarkScores.push(topSc);
+    p1Groups.push(group);
+  }
+
+  // 1d. Snap Part II per 2-question block
+  const p2Count = contest.enablePart2 ? Math.min(8, contest.part2Questions) : 0;
+  const p2ScanLimit = contest.enablePart2 ? (keys.length === 0 ? 8 : p2Count) : 0;
+  const p2BlockShifts = p1Starts.map((startX, blockIdx) => {
+    if (blockIdx * 2 >= p2ScanLimit) return { dx: 0, dy: 0 };
+    const pts: Array<{ cx: number; cy: number }> = [];
+    for (let sIdx = 0; sIdx < 4; sIdx++) {
+      for (let col = 0; col < 4; col++) {
+        pts.push({ cx: startX + col * 47.0, cy: 461.0 + sIdx * 24.2 });
+      }
     }
+    return snapBlockGridOffset(bodyThresh.gray, BODY_W, BODY_H, pts, 8.7, 8.7, 6);
+  });
+
+  const p2Groups: Array<
+    Array<Array<{ value: string; score: number; cx: number; cy: number }>>
+  > = [];
+  for (let q = 0; q < p2ScanLimit; q++) {
+    const block = Math.floor(q / 2);
+    const sub = q % 2;
+    const sh = p2BlockShifts[block];
+    const tx = p1Starts[block] + sub * 2 * 47.0 + sh.dx;
+    const fx = tx + 47.0;
+    const subGroups: Array<Array<{ value: string; score: number; cx: number; cy: number }>> = [];
+    for (let sIdx = 0; sIdx < 4; sIdx++) {
+      const cy = 461.0 + sIdx * 24.2 + sh.dy;
+      const st = measureCircleFill(bodyThresh, BODY_W, BODY_H, tx, cy, 6.5);
+      const sf = measureCircleFill(bodyThresh, BODY_W, BODY_H, fx, cy, 6.5);
+      subGroups.push([
+        { value: 'T', score: st, cx: tx, cy: HEADER_H + cy },
+        { value: 'F', score: sf, cx: fx, cy: HEADER_H + cy },
+      ]);
+    }
+    p2Groups.push(subGroups);
+  }
+
+  // 1e. Snap Part III per individual question box (Câu 1..6)
+  const p3Count = contest.enablePart3 ? Math.min(6, contest.part3Questions) : 0;
+  const p3ScanLimit = contest.enablePart3 ? (keys.length === 0 ? 6 : p3Count) : 0;
+  const p3QuestionGroups: Array<{
+    colGroups: Array<Array<{ value: string; score: number; cx: number; cy: number }>>;
+    overlays: BubbleCoord[];
+  }> = [];
+
+  for (let q = 0; q < p3ScanLimit; q++) {
+    const qx = 79.0 + q * 150.8;
+    const boxPts: Array<{ cx: number; cy: number }> = [];
+    for (let col = 0; col < 4; col++) {
+      const cx = qx + col * 32.6;
+      for (let d = 0; d <= 9; d++) {
+        boxPts.push({ cx, cy: 730.0 + d * 25.4 });
+      }
+    }
+    const sh = snapBlockGridOffset(bodyThresh.gray, BODY_W, BODY_H, boxPts, 8.7, 8.7, 6);
+    const qOverlays: BubbleCoord[] = [];
+    const colGroups: Array<Array<{ value: string; score: number; cx: number; cy: number }>> = [];
+
+    for (let col = 0; col < 4; col++) {
+      const cx = qx + col * 32.6 + sh.dx;
+      const group: Array<{ value: string; score: number; cx: number; cy: number }> = [];
+
+      if (col === 0) {
+        const cyMinus = 679.5 + sh.dy;
+        group.push({
+          value: '-',
+          score: measureCircleFill(bodyThresh, BODY_W, BODY_H, cx, cyMinus, 6.2),
+          cx,
+          cy: HEADER_H + cyMinus,
+        });
+        qOverlays.push({
+          id: `m_short_${q}_0_-`,
+          section: 'short',
+          index: q,
+          subIndex: col,
+          value: '-',
+          cx,
+          cy: HEADER_H + cyMinus,
+          r: 8.0,
+        });
+      }
+
+      if (col === 1 || col === 2) {
+        const cyComma = 704.5 + sh.dy;
+        group.push({
+          value: ',',
+          score: measureCircleFill(bodyThresh, BODY_W, BODY_H, cx, cyComma, 6.2),
+          cx,
+          cy: HEADER_H + cyComma,
+        });
+        qOverlays.push({
+          id: `m_short_${q}_${col}_,`,
+          section: 'short',
+          index: q,
+          subIndex: col,
+          value: ',',
+          cx,
+          cy: HEADER_H + cyComma,
+          r: 8.0,
+        });
+      }
+
+      for (let d = 0; d <= 9; d++) {
+        const cyDigit = 730.0 + d * 25.4 + sh.dy;
+        group.push({
+          value: String(d),
+          score: measureCircleFill(bodyThresh, BODY_W, BODY_H, cx, cyDigit, 6.2),
+          cx,
+          cy: HEADER_H + cyDigit,
+        });
+        qOverlays.push({
+          id: `m_short_${q}_${col}_${d}`,
+          section: 'short',
+          index: q,
+          subIndex: col,
+          value: String(d),
+          cx,
+          cy: HEADER_H + cyDigit,
+          r: 8.0,
+        });
+      }
+
+      colGroups.push(group);
+    }
+    p3QuestionGroups.push({ colGroups, overlays: qOverlays });
+  }
+
+  // === PASS 2: Sheet-Wide Bimodal Auto-Calibration & Confidence-Tracked Decoding ===
+  const allCalibrationGroups: Array<Array<{ value: string; score: number }>> = [
+    ...sbdGroups,
+    ...codeGroups,
+    ...p1Groups.slice(0, p1Count || p1Groups.length),
+    ...p2Groups.slice(0, p2Count || p2Groups.length).flat(),
+    ...p3QuestionGroups.slice(0, p3Count || p3QuestionGroups.length).flatMap((x) => x.colGroups),
+  ];
+  const cal = calibrateSheetBubbleThresholds(allCalibrationGroups);
+
+  // Decode SBD
+  const sbdCols: string[] = [];
+  sbdGroups.forEach((group, c) => {
+    const res = pickMarkedChoice(group, settings.eraseMode, cal.threshold, cal.allowFaintRescue);
+    if (res.lowConfidence && res.value && !res.multi) {
+      const hit = group.find((g) => g.value === res.value);
+      lowConfidenceItems.push({
+        section: 'sbd',
+        label: `SBD cột ${c + 1}`,
+        reason: res.lowConfidence,
+        cx: hit?.cx,
+        cy: hit?.cy,
+        r: 7.5,
+      });
+    }
+    sbdCols.push(res.multi ? '?' : res.value);
+  });
+  const sbd = sbdCols.join('');
+
+  // Decode Exam Code
+  const codeCols: string[] = [];
+  codeGroups.forEach((group, c) => {
+    const res = pickMarkedChoice(group, settings.eraseMode, cal.threshold, cal.allowFaintRescue);
+    if (res.lowConfidence && res.value && !res.multi) {
+      const hit = group.find((g) => g.value === res.value);
+      lowConfidenceItems.push({
+        section: 'examCode',
+        label: `Mã đề cột ${c + 1}`,
+        reason: res.lowConfidence,
+        cx: hit?.cx,
+        cy: hit?.cy,
+        r: 7.5,
+      });
+    }
+    codeCols.push(res.multi ? '?' : res.value);
+  });
+  const examCode = codeCols.join('');
+
+  // Decode Part I
+  const mcqAnswers: MCQChoice[] = [];
+  p1Groups.forEach((group, q) => {
+    const res = pickMarkedChoice(group, settings.eraseMode, cal.threshold, cal.allowFaintRescue);
     const picked = (res.value as MCQChoice) || '';
     mcqAnswers.push(picked);
 
+    if (q < p1Count && res.lowConfidence && picked && picked !== 'MULTI') {
+      const hit = group.find((g) => g.value === picked);
+      lowConfidenceItems.push({
+        section: 'mcq',
+        label: `Phần I Câu ${q + 1}`,
+        reason: res.lowConfidence,
+        cx: hit?.cx,
+        cy: hit?.cy,
+        r: 8.5,
+      });
+    }
+
     if (q < p1Count || picked !== '') {
-      for (let oi = 0; oi < 4; oi++) {
-        const cx = p1Starts[block] + oi * 47.0;
+      for (const item of group) {
         overlayBubbles.push({
-          id: `m_mcq_${q}_${choices[oi]}`,
+          id: `m_mcq_${q}_${item.value}`,
           section: 'mcq',
           index: q,
-          value: choices[oi],
-          cx,
-          cy: HEADER_H + cy,
+          value: item.value,
+          cx: item.cx,
+          cy: item.cy,
           r: 8.5,
         });
       }
     }
-  }
+  });
   while (mcqAnswers.length > p1Count && mcqAnswers[mcqAnswers.length - 1] === '') {
     mcqAnswers.pop();
   }
 
-  // 4. Decode Part II (True/False up to 8)
+  // Decode Part II
   const tfAnswers: TFQuestionAnswer[] = [];
-  if (contest.enablePart2) {
-    const subKeys: Array<keyof TFQuestionAnswer> = ['a', 'b', 'c', 'd'];
-    const p2Count = Math.min(8, contest.part2Questions);
-    const p2ScanLimit = keys.length === 0 ? 8 : p2Count;
-    for (let q = 0; q < p2ScanLimit; q++) {
-      const block = Math.floor(q / 2);
-      const sub = q % 2;
-      const tx = p1Starts[block] + sub * 2 * 47.0;
-      const fx = tx + 47.0;
-      const item: TFQuestionAnswer = { a: '', b: '', c: '', d: '' };
+  const subKeys: Array<keyof TFQuestionAnswer> = ['a', 'b', 'c', 'd'];
+  p2Groups.forEach((subGroups, q) => {
+    const item: TFQuestionAnswer = { a: '', b: '', c: '', d: '' };
+    subGroups.forEach((group, sIdx) => {
+      const res = pickMarkedChoice(group, settings.eraseMode, cal.threshold, cal.allowFaintRescue);
+      const picked = (res.value as TFChoice) || '';
+      item[subKeys[sIdx]] = picked;
 
-      for (let sIdx = 0; sIdx < 4; sIdx++) {
-        const cy = 461.0 + sIdx * 24.2;
-        const st = measureCircleFill(bodyThresh, BODY_W, BODY_H, tx, cy, 6.5);
-        const sf = measureCircleFill(bodyThresh, BODY_W, BODY_H, fx, cy, 6.5);
-        const res = pickMarkedChoice(
-          [
-            { value: 'T', score: st },
-            { value: 'F', score: sf },
-          ],
-          settings.eraseMode
-        );
-        item[subKeys[sIdx]] = (res.value as TFChoice) || '';
+      if (q < p2Count && res.lowConfidence && picked && picked !== 'MULTI') {
+        const hit = group.find((g) => g.value === picked);
+        lowConfidenceItems.push({
+          section: 'tf',
+          label: `Phần II Câu ${q + 1}${subKeys[sIdx]}`,
+          reason: res.lowConfidence,
+          cx: hit?.cx,
+          cy: hit?.cy,
+          r: 8.5,
+        });
       }
-      const hasAnyTf = item.a !== '' || item.b !== '' || item.c !== '' || item.d !== '';
-      if (q < p2Count || hasAnyTf) {
-        for (let sIdx = 0; sIdx < 4; sIdx++) {
-          const cy = 461.0 + sIdx * 24.2;
-          overlayBubbles.push(
-            {
-              id: `m_tf_${q}_${sIdx}_T`,
-              section: 'tf',
-              index: q,
-              subIndex: sIdx,
-              value: 'T',
-              cx: tx,
-              cy: HEADER_H + cy,
-              r: 8.5,
-            },
-            {
-              id: `m_tf_${q}_${sIdx}_F`,
-              section: 'tf',
-              index: q,
-              subIndex: sIdx,
-              value: 'F',
-              cx: fx,
-              cy: HEADER_H + cy,
-              r: 8.5,
-            }
-          );
+    });
+
+    const hasAnyTf = item.a !== '' || item.b !== '' || item.c !== '' || item.d !== '';
+    if (q < p2Count || hasAnyTf) {
+      subGroups.forEach((group, sIdx) => {
+        for (const entry of group) {
+          overlayBubbles.push({
+            id: `m_tf_${q}_${sIdx}_${entry.value}`,
+            section: 'tf',
+            index: q,
+            subIndex: sIdx,
+            value: entry.value,
+            cx: entry.cx,
+            cy: entry.cy,
+            r: 8.5,
+          });
         }
-      }
-      tfAnswers.push(item);
+      });
     }
-    while (
-      tfAnswers.length > p2Count &&
-      tfAnswers[tfAnswers.length - 1].a === '' &&
-      tfAnswers[tfAnswers.length - 1].b === '' &&
-      tfAnswers[tfAnswers.length - 1].c === '' &&
-      tfAnswers[tfAnswers.length - 1].d === ''
-    ) {
-      tfAnswers.pop();
-    }
+    tfAnswers.push(item);
+  });
+  while (
+    tfAnswers.length > p2Count &&
+    tfAnswers[tfAnswers.length - 1].a === '' &&
+    tfAnswers[tfAnswers.length - 1].b === '' &&
+    tfAnswers[tfAnswers.length - 1].c === '' &&
+    tfAnswers[tfAnswers.length - 1].d === ''
+  ) {
+    tfAnswers.pop();
   }
 
-  // 5. Decode Part III (Short Numeric up to 6) with intra-question & sheet-reference bleed rejection
-  const sortedStrong = [...strongMarkScores].sort((a, b) => a - b);
-  const sheetRefScore =
-    sortedStrong.length >= 4 ? sortedStrong[Math.floor(sortedStrong.length / 2)] : 0.65;
-
+  // Decode Part III
   const shortAnswers: string[] = [];
-  if (contest.enablePart3) {
-    const p3Count = Math.min(6, contest.part3Questions);
-    const p3ScanLimit = keys.length === 0 ? 6 : p3Count;
-    for (let q = 0; q < p3ScanLimit; q++) {
-      const qx = 79.0 + q * 150.8;
-      const qOverlays: typeof overlayBubbles = [];
-      const colGroups: Array<Array<{ value: string; score: number }>> = [];
+  p3QuestionGroups.forEach(({ colGroups, overlays }, q) => {
+    const { cols, lowConfidenceCols } = resolvePart3QuestionColumns(
+      colGroups,
+      settings.eraseMode,
+      cal
+    );
+    const str = cols.join('');
 
-      for (let col = 0; col < 4; col++) {
-        const cx = qx + col * 32.6;
-        const group: Array<{ value: string; score: number }> = [];
-
-        if (col === 0) {
-          const cyMinus = 679.5;
-          group.push({
-            value: '-',
-            score: measureCircleFill(bodyThresh, BODY_W, BODY_H, cx, cyMinus, 6.2),
-          });
-          qOverlays.push({
-            id: `m_short_${q}_0_-`,
-            section: 'short',
-            index: q,
-            subIndex: col,
-            value: '-',
-            cx,
-            cy: HEADER_H + cyMinus,
-            r: 8.0,
-          });
-        }
-
-        if (col === 1 || col === 2) {
-          const cyComma = 704.5;
-          group.push({
-            value: ',',
-            score: measureCircleFill(bodyThresh, BODY_W, BODY_H, cx, cyComma, 6.2),
-          });
-          qOverlays.push({
-            id: `m_short_${q}_${col}_,`,
-            section: 'short',
-            index: q,
-            subIndex: col,
-            value: ',',
-            cx,
-            cy: HEADER_H + cyComma,
-            r: 8.0,
-          });
-        }
-
-        for (let d = 0; d <= 9; d++) {
-          const cyDigit = 730.0 + d * 25.4;
-          group.push({
-            value: String(d),
-            score: measureCircleFill(bodyThresh, BODY_W, BODY_H, cx, cyDigit, 6.2),
-          });
-          qOverlays.push({
-            id: `m_short_${q}_${col}_${d}`,
-            section: 'short',
-            index: q,
-            subIndex: col,
-            value: String(d),
-            cx,
-            cy: HEADER_H + cyDigit,
-            r: 8.0,
-          });
-        }
-
-        colGroups.push(group);
+    if (q < p3Count && lowConfidenceCols.length > 0) {
+      for (const lc of lowConfidenceCols) {
+        const pickedVal = cols[lc.col];
+        const hit = colGroups[lc.col].find((g) => g.value === pickedVal);
+        lowConfidenceItems.push({
+          section: 'short',
+          label: `Phần III Câu ${q + 1}`,
+          reason: lc.reason,
+          cx: hit?.cx,
+          cy: hit?.cy,
+          r: 8.0,
+        });
       }
-
-      const resolvedCols = resolvePart3QuestionColumns(
-        colGroups,
-        settings.eraseMode,
-        sheetRefScore
-      );
-      const str = resolvedCols.join('');
-
-      if (q < p3Count || str !== '') {
-        overlayBubbles.push(...qOverlays);
-      }
-      shortAnswers.push(str);
     }
-    while (shortAnswers.length > p3Count && shortAnswers[shortAnswers.length - 1] === '') {
-      shortAnswers.pop();
+
+    if (q < p3Count || str !== '') {
+      overlayBubbles.push(...overlays);
     }
+    shortAnswers.push(str);
+  });
+  while (shortAnswers.length > p3Count && shortAnswers[shortAnswers.length - 1] === '') {
+    shortAnswers.pop();
   }
 
   const grade = computePaperGrade(
@@ -1211,6 +1720,17 @@ function scanMinistryBgdSheet(
     shortAnswers,
     0
   );
+
+  if (lowConfidenceItems.length > 0) {
+    const uniqueLabels = [...new Set(lowConfidenceItems.map((x) => x.label))];
+    const preview =
+      uniqueLabels.slice(0, 4).join(', ') +
+      (uniqueLabels.length > 4 ? ` (+${uniqueLabels.length - 4})` : '');
+    grade.warnings.push({
+      kind: 'low_confidence',
+      message: `Borderline / faint or erased mark(s) — quick check: ${preview}`,
+    });
+  }
 
   // Build composite 1000x1414 RGBA:
   // - Top-left (673x364): Student metadata box [hTL, hTM, mM, mL]
@@ -1272,7 +1792,8 @@ function scanMinistryBgdSheet(
     mcqAnswers,
     tfAnswers,
     shortAnswers,
-    grade
+    grade,
+    lowConfidenceItems
   );
 
   return {
@@ -1284,6 +1805,7 @@ function scanMinistryBgdSheet(
     tfAnswers,
     shortAnswers,
     grade,
+    lowConfidenceItems,
     annotatedDataUrl,
   };
 }
@@ -1304,12 +1826,12 @@ export function scanSheetFromImageData(
 
   if (!overrideCorners && contest.formId === 'bgd_2025') {
     let blobs = extractSquareFiducials(binary, gray, width, height);
-    let ministry = detectMinistryBgdConstellation(blobs, width);
+    let ministry = detectMinistryBgdConstellation(blobs, width, height);
     // Low-contrast / washed-out lighting fallback pass
     if (!ministry) {
       const retry = adaptiveThresholdImage(data, width, height, 0.86, 28);
       blobs = extractSquareFiducials(retry.binary, retry.gray, width, height);
-      ministry = detectMinistryBgdConstellation(blobs, width);
+      ministry = detectMinistryBgdConstellation(blobs, width, height);
       if (ministry) {
         binary = retry.binary;
         gray = retry.gray;
@@ -1350,42 +1872,107 @@ export function scanSheetFromImageData(
   );
   const warpedData = normalizeIlluminationRgba(rawWarpedData, CANONICAL_W, CANONICAL_H);
 
-  const warpedThresh = adaptiveThresholdImage(warpedData, CANONICAL_W, CANONICAL_H, 0.83, 28);
+  const warpedThresh = adaptiveThresholdImage(warpedData, CANONICAL_W, CANONICAL_H, 0.81, 28);
   const geom = buildSheetGeometry(contest);
 
+  // Per-section local sub-block snap for curved/photocopied TNCraft sheets
+  const sectionShifts = new Map<string, { dx: number; dy: number }>();
+  for (const sec of ['sbd', 'examCode', 'mcq', 'tf', 'short'] as const) {
+    const secBubbles = geom.bubbles.filter((b) => b.section === sec);
+    if (secBubbles.length >= 8) {
+      const avgR = secBubbles[0].r;
+      const sh = snapBlockGridOffset(
+        warpedThresh.gray,
+        CANONICAL_W,
+        CANONICAL_H,
+        secBubbles,
+        avgR,
+        avgR,
+        5
+      );
+      sectionShifts.set(sec, sh);
+    }
+  }
+
+  const shiftedBubbles: BubbleCoord[] = geom.bubbles.map((b) => {
+    const sh = sectionShifts.get(b.section) || { dx: 0, dy: 0 };
+    return { ...b, cx: b.cx + sh.dx, cy: b.cy + sh.dy };
+  });
+
   const fillScores = new Map<string, number>();
-  for (const b of geom.bubbles) {
+  for (const b of shiftedBubbles) {
     fillScores.set(
       b.id,
       measureCircleFill(warpedThresh, CANONICAL_W, CANONICAL_H, b.cx, b.cy, b.r * 0.76)
     );
   }
 
-  const pickFromGroup = (group: BubbleCoord[]) =>
-    pickMarkedChoice(
-      group.map((b) => ({ value: b.value, score: fillScores.get(b.id) || 0 })),
-      settings.eraseMode
+  // Sheet-wide calibration across all groups
+  const allStdGroups: Array<Array<{ value: string; score: number }>> = [];
+  for (let c = 0; c < contest.sbdDigits; c++) {
+    allStdGroups.push(
+      shiftedBubbles
+        .filter((b) => b.section === 'sbd' && b.index === c)
+        .map((b) => ({ value: b.value, score: fillScores.get(b.id) || 0 }))
     );
+  }
+  for (let c = 0; c < contest.examCodeDigits; c++) {
+    allStdGroups.push(
+      shiftedBubbles
+        .filter((b) => b.section === 'examCode' && b.index === c)
+        .map((b) => ({ value: b.value, score: fillScores.get(b.id) || 0 }))
+    );
+  }
+  const mcqCount = contest.formId === 'bgd_2025' ? contest.part1Questions : contest.totalQuestions;
+  for (let q = 0; q < mcqCount; q++) {
+    allStdGroups.push(
+      shiftedBubbles
+        .filter((b) => b.section === 'mcq' && b.index === q)
+        .map((b) => ({ value: b.value, score: fillScores.get(b.id) || 0 }))
+    );
+  }
+  const cal = calibrateSheetBubbleThresholds(allStdGroups);
+  const lowConfidenceItems: LowConfidenceItem[] = [];
+
+  const pickFromGroup = (group: BubbleCoord[], label: string, section: LowConfidenceItem['section']) => {
+    const res = pickMarkedChoice(
+      group.map((b) => ({ value: b.value, score: fillScores.get(b.id) || 0 })),
+      settings.eraseMode,
+      cal.threshold,
+      cal.allowFaintRescue
+    );
+    if (res.lowConfidence && res.value && !res.multi) {
+      const hit = group.find((b) => b.value === res.value);
+      lowConfidenceItems.push({
+        section,
+        label,
+        reason: res.lowConfidence,
+        cx: hit?.cx,
+        cy: hit?.cy,
+        r: hit?.r,
+      });
+    }
+    return res;
+  };
 
   let sbd = '';
   for (let c = 0; c < contest.sbdDigits; c++) {
-    const group = geom.bubbles.filter((b) => b.section === 'sbd' && b.index === c);
-    const res = pickFromGroup(group);
+    const group = shiftedBubbles.filter((b) => b.section === 'sbd' && b.index === c);
+    const res = pickFromGroup(group, `SBD cột ${c + 1}`, 'sbd');
     sbd += res.multi ? '?' : res.value || '';
   }
 
   let examCode = '';
   for (let c = 0; c < contest.examCodeDigits; c++) {
-    const group = geom.bubbles.filter((b) => b.section === 'examCode' && b.index === c);
-    const res = pickFromGroup(group);
+    const group = shiftedBubbles.filter((b) => b.section === 'examCode' && b.index === c);
+    const res = pickFromGroup(group, `Mã đề cột ${c + 1}`, 'examCode');
     examCode += res.multi ? '?' : res.value || '';
   }
 
-  const mcqCount = contest.formId === 'bgd_2025' ? contest.part1Questions : contest.totalQuestions;
   const mcqAnswers: MCQChoice[] = [];
   for (let q = 0; q < mcqCount; q++) {
-    const group = geom.bubbles.filter((b) => b.section === 'mcq' && b.index === q);
-    const res = pickFromGroup(group);
+    const group = shiftedBubbles.filter((b) => b.section === 'mcq' && b.index === q);
+    const res = pickFromGroup(group, `Câu ${q + 1}`, 'mcq');
     mcqAnswers.push((res.value as MCQChoice) || '');
   }
 
@@ -1395,10 +1982,10 @@ export function scanSheetFromImageData(
     for (let q = 0; q < contest.part2Questions; q++) {
       const item: TFQuestionAnswer = { a: '', b: '', c: '', d: '' };
       for (let sIdx = 0; sIdx < 4; sIdx++) {
-        const group = geom.bubbles.filter(
+        const group = shiftedBubbles.filter(
           (b) => b.section === 'tf' && b.index === q && b.subIndex === sIdx
         );
-        const res = pickFromGroup(group);
+        const res = pickFromGroup(group, `Phần II Câu ${q + 1}${subKeys[sIdx]}`, 'tf');
         item[subKeys[sIdx]] = (res.value as TFChoice) || '';
       }
       tfAnswers.push(item);
@@ -1410,19 +1997,36 @@ export function scanSheetFromImageData(
     for (let q = 0; q < contest.part3Questions; q++) {
       const colGroups: Array<Array<{ value: string; score: number }>> = [];
       for (let col = 0; col < 4; col++) {
-        const group = geom.bubbles.filter(
+        const group = shiftedBubbles.filter(
           (b) => b.section === 'short' && b.index === q && b.subIndex === col
         );
         colGroups.push(
           group.map((b) => ({ value: b.value, score: fillScores.get(b.id) || 0 }))
         );
       }
-      const resolvedCols = resolvePart3QuestionColumns(
+      const { cols, lowConfidenceCols } = resolvePart3QuestionColumns(
         colGroups,
         settings.eraseMode,
-        0.55
+        cal
       );
-      shortAnswers.push(resolvedCols.join(''));
+      for (const lc of lowConfidenceCols) {
+        const hit = shiftedBubbles.find(
+          (b) =>
+            b.section === 'short' &&
+            b.index === q &&
+            b.subIndex === lc.col &&
+            b.value === cols[lc.col]
+        );
+        lowConfidenceItems.push({
+          section: 'short',
+          label: `Phần III Câu ${q + 1}`,
+          reason: lc.reason,
+          cx: hit?.cx,
+          cy: hit?.cy,
+          r: hit?.r,
+        });
+      }
+      shortAnswers.push(cols.join(''));
     }
   }
 
@@ -1437,16 +2041,28 @@ export function scanSheetFromImageData(
     0
   );
 
+  if (lowConfidenceItems.length > 0) {
+    const uniqueLabels = [...new Set(lowConfidenceItems.map((x) => x.label))];
+    const preview =
+      uniqueLabels.slice(0, 4).join(', ') +
+      (uniqueLabels.length > 4 ? ` (+${uniqueLabels.length - 4})` : '');
+    grade.warnings.push({
+      kind: 'low_confidence',
+      message: `Borderline / faint or erased mark(s) — quick check: ${preview}`,
+    });
+  }
+
   const annotatedDataUrl = renderAnnotatedOverlay(
     warpedData,
-    geom.bubbles,
+    shiftedBubbles,
     keys,
     sbd,
     examCode,
     mcqAnswers,
     tfAnswers,
     shortAnswers,
-    grade
+    grade,
+    lowConfidenceItems
   );
 
   return {
@@ -1458,6 +2074,7 @@ export function scanSheetFromImageData(
     tfAnswers,
     shortAnswers,
     grade,
+    lowConfidenceItems,
     annotatedDataUrl,
   };
 }
@@ -1471,7 +2088,8 @@ function renderAnnotatedOverlay(
   mcqAnswers: MCQChoice[],
   tfAnswers: TFQuestionAnswer[],
   shortAnswers: string[],
-  grade: GradeComputation
+  grade: GradeComputation,
+  lowConfidenceItems: LowConfidenceItem[] = []
 ): string {
   if (typeof document === 'undefined') return '';
   const canvas = document.createElement('canvas');
@@ -1522,6 +2140,13 @@ function renderAnnotatedOverlay(
         const color = !hasKey ? '#d97706' : isCorrect ? '#16a34a' : '#dc2626';
         drawRing(ctx, b.cx, b.cy, b.r + 2, color, 2.6);
       }
+    }
+  }
+
+  // Highlight borderline / low-confidence bubbles with an amber outer halo so teachers can spot-check fast
+  for (const lc of lowConfidenceItems) {
+    if (lc.cx !== undefined && lc.cy !== undefined) {
+      drawRing(ctx, lc.cx, lc.cy, (lc.r || 8) + 6, '#f59e0b', 2.2, true);
     }
   }
 

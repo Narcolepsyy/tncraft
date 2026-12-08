@@ -62,6 +62,8 @@ export const ScannerPanel: React.FC<Props> = ({
   const streamRef = useRef<MediaStream | null>(null);
   const mountedRef = useRef<boolean>(true);
   const stableFramesRef = useRef<number>(0);
+  const lastQuadRef = useRef<CornerQuad | null>(null);
+  const capturingBurstRef = useRef<boolean>(false);
 
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraStarting, setCameraStarting] = useState(false);
@@ -71,6 +73,7 @@ export const ScannerPanel: React.FC<Props> = ({
   const [torchOn, setTorchOn] = useState(false);
   const [lowLightWarn, setLowLightWarn] = useState(false);
   const [blurWarn, setBlurWarn] = useState(false);
+  const [movingWarn, setMovingWarn] = useState(false);
   const [cameraError, setCameraError] = useState<string>('');
   const [lockedCorners, setLockedCorners] = useState(false);
   const [scanResult, setScanResult] = useState<ScanResult | null>(null);
@@ -107,8 +110,11 @@ export const ScannerPanel: React.FC<Props> = ({
     setTorchOn(false);
     setLowLightWarn(false);
     setBlurWarn(false);
+    setMovingWarn(false);
     setLockedCorners(false);
     stableFramesRef.current = 0;
+    lastQuadRef.current = null;
+    capturingBurstRef.current = false;
   };
 
   useEffect(() => {
@@ -430,20 +436,38 @@ export const ScannerPanel: React.FC<Props> = ({
 
       if (quad) {
         setLockedCorners(true);
-        // Only count sharp frames toward auto-capture so hand shake doesn't snap a blurry image
-        if (!quality.blurry) {
+        const prevQuad = lastQuadRef.current;
+        let maxMove = 0;
+        if (prevQuad) {
+          maxMove = Math.max(
+            Math.hypot(quad.tl.x - prevQuad.tl.x, quad.tl.y - prevQuad.tl.y),
+            Math.hypot(quad.tr.x - prevQuad.tr.x, quad.tr.y - prevQuad.tr.y),
+            Math.hypot(quad.br.x - prevQuad.br.x, quad.br.y - prevQuad.br.y),
+            Math.hypot(quad.bl.x - prevQuad.bl.x, quad.bl.y - prevQuad.bl.y)
+          );
+        }
+        lastQuadRef.current = quad;
+        const isMoving = Boolean(prevQuad && maxMove > pw * 0.02);
+        setMovingWarn(isMoving);
+
+        // Only count sharp AND physically still frames toward auto-capture
+        if (!quality.blurry && !isMoving) {
           stableFramesRef.current += 1;
+        } else {
+          stableFramesRef.current = Math.max(0, stableFramesRef.current - 1);
         }
         const neededFrames =
           settings.autoCaptureDelayMs === 0
             ? 999999
             : Math.max(2, Math.round(settings.autoCaptureDelayMs / 250));
-        if (stableFramesRef.current >= neededFrames) {
+        if (stableFramesRef.current >= neededFrames && !capturingBurstRef.current) {
           stableFramesRef.current = 0;
           captureCurrentVideoFrame();
         }
       } else {
         setLockedCorners(false);
+        setMovingWarn(false);
+        lastQuadRef.current = null;
         stableFramesRef.current = 0;
       }
     }, 240);
@@ -454,15 +478,55 @@ export const ScannerPanel: React.FC<Props> = ({
     };
   }, [cameraActive, scanResult, settings.autoCaptureDelayMs]);
 
-  const captureCurrentVideoFrame = () => {
+  /**
+   * Grab a fast 3-frame burst (~140ms total) and select the frame with the highest Laplacian sharpness
+   * to defeat handheld micro-jitter and autofocus hunting.
+   */
+  const captureCurrentVideoFrame = async () => {
     const vid = videoRef.current;
-    if (!vid || vid.videoWidth < 100) return;
-    const cap = document.createElement('canvas');
-    cap.width = vid.videoWidth;
-    cap.height = vid.videoHeight;
-    cap.getContext('2d')!.drawImage(vid, 0, 0);
-    processSourceCanvas(cap);
-    stopCamera();
+    if (!vid || vid.videoWidth < 100 || capturingBurstRef.current) return;
+    capturingBurstRef.current = true;
+
+    const evalCanvas = document.createElement('canvas');
+    let bestCanvas: HTMLCanvasElement | null = null;
+    let bestSharpness = -1;
+
+    for (let i = 0; i < 3; i++) {
+      if (!mountedRef.current || !videoRef.current || videoRef.current.videoWidth < 100) break;
+      const v = videoRef.current;
+      const cap = document.createElement('canvas');
+      cap.width = v.videoWidth;
+      cap.height = v.videoHeight;
+      cap.getContext('2d')!.drawImage(v, 0, 0);
+
+      // Score sharpness on a 420px downsampled probe (~2ms)
+      const scale = Math.min(1, 420 / cap.width);
+      const ew = Math.max(32, Math.round(cap.width * scale));
+      const eh = Math.max(32, Math.round(cap.height * scale));
+      evalCanvas.width = ew;
+      evalCanvas.height = eh;
+      const ectx = evalCanvas.getContext('2d')!;
+      ectx.drawImage(cap, 0, 0, ew, eh);
+      const rgba = ectx.getImageData(0, 0, ew, eh).data;
+      const gray = new Uint8Array(ew * eh);
+      for (let idx = 0, p = 0; idx < gray.length; idx++, p += 4) {
+        gray[idx] = (rgba[p] * 77 + rgba[p + 1] * 150 + rgba[p + 2] * 29) >> 8;
+      }
+      const q = assessFrameQuality(gray, ew, eh);
+      if (q.sharpness > bestSharpness) {
+        bestSharpness = q.sharpness;
+        bestCanvas = cap;
+      }
+      if (i < 2) {
+        await new Promise((r) => window.setTimeout(r, 65));
+      }
+    }
+
+    capturingBurstRef.current = false;
+    if (bestCanvas) {
+      processSourceCanvas(bestCanvas);
+      stopCamera();
+    }
   };
 
   const processSourceCanvas = (canvas: HTMLCanvasElement, customQuad?: CornerQuad) => {
@@ -567,7 +631,7 @@ export const ScannerPanel: React.FC<Props> = ({
 
   const activeGrade = useMemo(() => {
     if (!scanResult) return null;
-    return computePaperGrade(
+    const base = computePaperGrade(
       contest,
       sortedKeys,
       selectedSbd,
@@ -578,6 +642,11 @@ export const ScannerPanel: React.FC<Props> = ({
       0,
       existingPapers
     );
+    const lowConfWarns = scanResult.grade.warnings.filter((w) => w.kind === 'low_confidence');
+    if (lowConfWarns.length > 0) {
+      return { ...base, warnings: [...base.warnings, ...lowConfWarns] };
+    }
+    return base;
   }, [contest, sortedKeys, selectedSbd, selectedExamCode, scanResult, existingPapers]);
 
   const handleConfirmSave = async () => {
@@ -709,15 +778,15 @@ export const ScannerPanel: React.FC<Props> = ({
               )}
 
               {!cameraStarting && !needsManualPlayTap && (
-                <div className={`corner-pill ${lockedCorners ? 'locked' : ''}`}>
+                <div className={`corner-pill ${lockedCorners && !movingWarn && !blurWarn ? 'locked' : ''}`}>
                   {lockedCorners
-                    ? blurWarn
+                    ? blurWarn || movingWarn
                       ? lang === 'vi'
-                        ? '✓ Đã thấy 4 góc — giữ chắc tay để lấy nét...'
+                        ? '✓ Đã thấy 4 góc — giữ chắc tay cho hết rung...'
                         : '✓ 4 corners found — hold steady to focus...'
                       : lang === 'vi'
-                        ? '✓ Đã khóa 4 góc nét — giữ yên...'
-                        : '✓ 4 corners locked sharp — hold steady...'
+                        ? '✓ Đã khóa 4 góc ổn định — đang chụp nét nhất...'
+                        : '✓ 4 corners locked still — capturing sharpest...'
                     : lowLightWarn
                       ? lang === 'vi'
                         ? '⚠ Hơi thiếu sáng — bật Đèn hoặc nghiêng tránh bóng râm'

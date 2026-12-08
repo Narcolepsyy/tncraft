@@ -364,5 +364,119 @@ describe.runIf(hasRealData)('Real-World Vietnamese Exam Data Integration (real_d
     expect(bleedScan.shortAnswers[2]).toBe('3'); // Must remain 1-digit '3', NOT '331' or '31'
     expect(bleedScan.shortAnswers).toEqual(['-0,6', '5400', '3', '3,5']);
     expect(bleedScan.grade.totalScore).toBe(5.5);
+
+    // Step 7: Full Rotation Invariance Stress Test (90°, 180° upside-down, 270°) on real photo
+    const rotateImageData = (src: ImageData, deg: 90 | 180 | 270): ImageData => {
+      const sW = src.width;
+      const sH = src.height;
+      const dW = deg === 180 ? sW : sH;
+      const dH = deg === 180 ? sH : sW;
+      const out = new Uint8ClampedArray(dW * dH * 4);
+      for (let y = 0; y < sH; y++) {
+        for (let x = 0; x < sW; x++) {
+          let nx = x;
+          let ny = y;
+          if (deg === 90) {
+            nx = sH - 1 - y;
+            ny = x;
+          } else if (deg === 180) {
+            nx = sW - 1 - x;
+            ny = sH - 1 - y;
+          } else {
+            nx = y;
+            ny = sW - 1 - x;
+          }
+          const si = (y * sW + x) * 4;
+          const di = (ny * dW + nx) * 4;
+          out[di] = src.data[si];
+          out[di + 1] = src.data[si + 1];
+          out[di + 2] = src.data[si + 2];
+          out[di + 3] = 255;
+        }
+      }
+      return { width: dW, height: dH, data: out, colorSpace: 'srgb' } as ImageData;
+    };
+
+    for (const deg of [90, 180, 270] as const) {
+      const rotated = rotateImageData(imgData, deg);
+      const rotScan = scanSheetFromImageData(rotated, syncedContest, keys12, {
+        eraseMode: 'normal',
+      });
+      expect(rotScan.cornersDetected).toBe(true);
+      expect(rotScan.sbd).toBe('11000001');
+      expect(rotScan.examCode).toBe('1003');
+      expect(rotScan.mcqAnswers).toEqual(preKeyScan.mcqAnswers);
+      expect(rotScan.tfAnswers).toEqual(preKeyScan.tfAnswers.slice(0, 2));
+      expect(rotScan.shortAnswers).toEqual(preKeyScan.shortAnswers.slice(0, 4));
+      expect(rotScan.grade.totalScore).toBe(5.5);
+    }
+
+    // Step 8: Simultaneous Window Glare Hotspot + Deep Opposite-Corner Shadow Stress Test
+    const glareShadowRgba = new Uint8ClampedArray(imgData.data.length);
+    for (let y = 0; y < H; y++) {
+      const yn = y / H;
+      for (let x = 0; x < W; x++) {
+        const xn = x / W;
+        // Top-right bright lamp glare (+70 lift) + bottom-left deep hand shadow (0.34x dim)
+        const glare = Math.exp(-(((xn - 0.85) ** 2 + (yn - 0.2) ** 2) / 0.08)) * 75;
+        const shadow = 0.34 + 0.66 * Math.min(1, Math.hypot(xn, 1 - yn) / 1.1);
+        const p = (y * W + x) * 4;
+        glareShadowRgba[p] = Math.max(
+          0,
+          Math.min(255, Math.round(imgData.data[p] * shadow + glare))
+        );
+        glareShadowRgba[p + 1] = Math.max(
+          0,
+          Math.min(255, Math.round(imgData.data[p + 1] * shadow + glare))
+        );
+        glareShadowRgba[p + 2] = Math.max(
+          0,
+          Math.min(255, Math.round(imgData.data[p + 2] * shadow + glare))
+        );
+        glareShadowRgba[p + 3] = 255;
+      }
+    }
+    const glareScan = scanSheetFromImageData(
+      { width: W, height: H, data: glareShadowRgba, colorSpace: 'srgb' } as ImageData,
+      syncedContest,
+      keys12,
+      { eraseMode: 'normal' }
+    );
+    expect(glareScan.cornersDetected).toBe(true);
+    expect(glareScan.sbd).toBe('11000001');
+    expect(glareScan.examCode).toBe('1003');
+    expect(glareScan.mcqAnswers).toEqual(preKeyScan.mcqAnswers);
+    expect(glareScan.tfAnswers).toEqual(preKeyScan.tfAnswers.slice(0, 2));
+    expect(glareScan.shortAnswers).toEqual(preKeyScan.shortAnswers.slice(0, 4));
+    expect(glareScan.grade.totalScore).toBe(5.5);
+
+    // Step 9: Occluded Fiducial Corner Stress Test (simulating thumb covering bottom-left bL square)
+    const occludedRgba = new Uint8ClampedArray(imgData.data);
+    const thumbX = Math.round(preKeyScan.corners.bl.x);
+    const thumbY = Math.round(preKeyScan.corners.bl.y);
+    const thumbR = 38;
+    for (let y = Math.max(0, thumbY - thumbR); y <= Math.min(H - 1, thumbY + thumbR); y++) {
+      for (let x = Math.max(0, thumbX - thumbR); x <= Math.min(W - 1, thumbX + thumbR); x++) {
+        if ((x - thumbX) ** 2 + (y - thumbY) ** 2 <= thumbR * thumbR) {
+          const p = (y * W + x) * 4;
+          occludedRgba[p] = 212;
+          occludedRgba[p + 1] = 180;
+          occludedRgba[p + 2] = 154;
+        }
+      }
+    }
+    const occludedScan = scanSheetFromImageData(
+      { width: W, height: H, data: occludedRgba, colorSpace: 'srgb' } as ImageData,
+      syncedContest,
+      keys12,
+      { eraseMode: 'normal' }
+    );
+    expect(occludedScan.cornersDetected).toBe(true);
+    expect(occludedScan.sbd).toBe('11000001');
+    expect(occludedScan.examCode).toBe('1003');
+    expect(occludedScan.mcqAnswers).toEqual(preKeyScan.mcqAnswers);
+    expect(occludedScan.tfAnswers).toEqual(preKeyScan.tfAnswers.slice(0, 2));
+    expect(occludedScan.shortAnswers).toEqual(preKeyScan.shortAnswers.slice(0, 4));
+    expect(occludedScan.grade.totalScore).toBe(5.5);
   });
 });
